@@ -40,7 +40,7 @@ const BLACKLIST_DOMAINS = loadConfigFile('./config_blacklist_domains.json', [
     'boosty.to', 'skillbox.ru'
 ]);
 
-const API_KEYS = ('./config_api_keys.json');
+const API_KEYS = loadConfigFile('./config_api_keys.json');
 
 // ================== КОНФИГУРАЦИЯ ==================
 const CONFIG = {
@@ -51,7 +51,7 @@ const CONFIG = {
     ],
     MIN_SUBSCRIBERS: 50000,
     LANGUAGE: 'en',
-    MAX_CHANNELS_PER_KEYWORD: 3,
+    MAX_CHANNELS_PER_KEYWORD: 20,
     RECHECK_DAYS: 60,
     BLACKLIST_DOMAINS: BLACKLIST_DOMAINS,
     OUTPUT_FILE: 'youtube_channels_with_websites.csv',
