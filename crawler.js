@@ -5,29 +5,130 @@ const { open } = require('sqlite');
 const fs = require('fs');
 const { parse } = require('json2csv');
 
+// ================== ЗАГРУЗКА КОНФИГУРАЦИЙ ==================
+// Функция для безопасной загрузки JSON файлов
+function loadConfigFile(filePath, defaultValue = []) {
+    try {
+        if (fs.existsSync(filePath)) {
+            const content = fs.readFileSync(filePath, 'utf8');
+            const data = JSON.parse(content);
+            console.log(`✅ Загружен конфиг: ${filePath} (${data.length} элементов)`);
+            return data;
+        } else {
+            console.log(`⚠️  Файл ${filePath} не найден, использую значения по умолчанию`);
+            return defaultValue;
+        }
+    } catch (error) {
+        console.error(`❌ Ошибка загрузки ${filePath}:`, error.message);
+        return defaultValue;
+    }
+}
+
+// Загружаем конфигурационные файлы
+const PRIORITY_ANCHORS = loadConfigFile('./config_priority_anchors.json', [
+    'website', 'site', 'official', 'get', 'book', 'buy', 'shop'
+]);
+
+const BLACKLIST_DOMAINS = loadConfigFile('./config_blacklist_domains.json', [
+    'youtube.com', 'youtu.be', 'facebook.com', 'instagram.com',
+    'tiktok.com', 'twitter.com', 'x.com', 'linkedin.com',
+    'patreon.com', 't.me', 'discord.gg', 'linktr.ee', 'bio.site',
+    'spotify.com', 'soundcloud.com', 'vimeo.com', 'twitch.tv',
+    'reddit.com', 'pinterest.com', 'apple.co', 'play.google.com',
+    'apps.apple.com', 'amazon.com', 'eventbrite.com', 'meetup.com',
+    'calendly.com', 'notion.so', 'github.com', 'figma.com',
+    'boosty.to', 'skillbox.ru'
+]);
+
+const API_KEYS = ('./config_api_keys.json');
+
 // ================== КОНФИГУРАЦИЯ ==================
 const CONFIG = {
-    YOUTUBE_API_KEY: 'YOUR_YOUTUBE_API_KEY',
+    YOUTUBE_API_KEYS: API_KEYS,
+    PRIORITY_ANCHORS: PRIORITY_ANCHORS,
     SEARCH_KEYWORDS: [
         'cottage',
     ],
     MIN_SUBSCRIBERS: 50000,
     LANGUAGE: 'en',
     MAX_CHANNELS_PER_KEYWORD: 3,
-    RECHECK_DAYS: 30, // Через сколько дней перепроверять канал
-    BLACKLIST_DOMAINS: [
-        'youtube.com', 'youtu.be', 'facebook.com', 'instagram.com',
-        'tiktok.com', 'twitter.com', 'x.com', 'linkedin.com',
-        'patreon.com', 't.me', 'discord.gg', 'linktr.ee', 'bio.site',
-        'spotify.com', 'soundcloud.com', 'vimeo.com', 'twitch.tv',
-        'reddit.com', 'pinterest.com', 'apple.co', 'play.google.com',
-        'apps.apple.com', 'amazon.com', 'eventbrite.com', 'meetup.com',
-        'calendly.com', 'notion.so', 'github.com', 'figma.com','patreon.com',
-        'boosty.to','skillbox.ru'
-    ],
+    RECHECK_DAYS: 60,
+    BLACKLIST_DOMAINS: BLACKLIST_DOMAINS,
     OUTPUT_FILE: 'youtube_channels_with_websites.csv',
-    DATABASE_FILE: 'youtube_scraper.db'
+    DATABASE_FILE: 'youtube_scraper.db',
+    MAX_CONCURRENT_CHECKS: 5,
+    QUOTA_LIMIT: 10000,
+    REQUEST_DELAY: 100
 };
+
+// ================== API KEY MANAGER ==================
+class ApiKeyManager {
+    constructor(apiKeys) {
+        this.apiKeys = apiKeys;
+        this.currentKeyIndex = 0;
+        this.keyQuotas = {};
+        this.keyFailures = {};
+        
+        apiKeys.forEach(key => {
+            this.keyQuotas[key] = CONFIG.QUOTA_LIMIT;
+            this.keyFailures[key] = 0;
+        });
+    }
+
+    getCurrentKey() {
+        return this.apiKeys[this.currentKeyIndex];
+    }
+
+    rotateKey() {
+        this.currentKeyIndex = (this.currentKeyIndex + 1) % this.apiKeys.length;
+        console.log(`🔄 Переключение на API ключ ${this.currentKeyIndex + 1}/${this.apiKeys.length}`);
+        return this.getCurrentKey();
+    }
+
+    useQuota(amount) {
+        const key = this.getCurrentKey();
+        this.keyQuotas[key] -= amount;
+        
+        if (this.keyQuotas[key] <= 0) {
+            console.log(`⚠️ Ключ ${this.currentKeyIndex + 1} исчерпал квоту, ротация...`);
+            return this.rotateKey();
+        }
+        
+        return key;
+    }
+
+    getRemainingQuota() {
+        const key = this.getCurrentKey();
+        return this.keyQuotas[key];
+    }
+
+    markFailure() {
+        const key = this.getCurrentKey();
+        this.keyFailures[key]++;
+        
+        if (this.keyFailures[key] > 3) {
+            console.log(`⚠️ Ключ ${this.currentKeyIndex + 1} имеет много ошибок, ротация...`);
+            return this.rotateKey();
+        }
+    }
+
+    getYoutubeClient() {
+        const key = this.getCurrentKey();
+        return google.youtube({
+            version: 'v3',
+            auth: key
+        });
+    }
+
+    getStats() {
+        return {
+            totalKeys: this.apiKeys.length,
+            currentKeyIndex: this.currentKeyIndex,
+            quotas: this.keyQuotas,
+            failures: this.keyFailures
+        };
+    }
+}
 
 // ================== КЛАСС БАЗЫ ДАННЫХ ==================
 class YouTubeScraperDatabase {
@@ -47,7 +148,6 @@ class YouTubeScraperDatabase {
     }
 
     async createTables() {
-        // Таблица для отслеживания каналов
         await this.db.exec(`
             CREATE TABLE IF NOT EXISTS channels (
                 channel_id TEXT PRIMARY KEY,
@@ -66,7 +166,6 @@ class YouTubeScraperDatabase {
             )
         `);
 
-        // Таблица для проверенных сайтов
         await this.db.exec(`
             CREATE TABLE IF NOT EXISTS websites (
                 url TEXT PRIMARY KEY,
@@ -82,24 +181,22 @@ class YouTubeScraperDatabase {
             )
         `);
 
-        // Таблица для истории поиска (логирование)
         await this.db.exec(`
-            CREATE TABLE IF NOT EXISTS search_history (
+            CREATE TABLE IF NOT EXISTS api_stats (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                search_keyword TEXT,
-                channels_found INTEGER,
-                processed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                api_key_index INTEGER,
+                quota_used INTEGER,
+                requests_made INTEGER,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
             )
         `);
 
-        // Создаем индексы для быстрого поиска
         await this.db.exec('CREATE INDEX IF NOT EXISTS idx_channels_last_checked ON channels(last_checked)');
         await this.db.exec('CREATE INDEX IF NOT EXISTS idx_websites_domain ON websites(domain)');
         await this.db.exec('CREATE INDEX IF NOT EXISTS idx_websites_last_checked ON websites(last_checked)');
     }
 
-    // Проверяем, нужно ли обрабатывать канал
-    async shouldProcessChannel(channelId, recheckDays = 30) {
+    async shouldProcessChannel(channelId, recheckDays = 60) {
         const result = await this.db.get(
             `SELECT channel_id, last_checked, check_count 
              FROM channels 
@@ -129,7 +226,6 @@ class YouTubeScraperDatabase {
         };
     }
 
-    // Сохраняем или обновляем информацию о канале
     async saveChannel(channelData) {
         const now = new Date().toISOString();
         
@@ -139,7 +235,6 @@ class YouTubeScraperDatabase {
         );
 
         if (existing) {
-            // Обновляем существующую запись
             await this.db.run(
                 `UPDATE channels SET
                     channel_title = COALESCE(?, channel_title),
@@ -169,7 +264,6 @@ class YouTubeScraperDatabase {
                 ]
             );
         } else {
-            // Создаем новую запись
             await this.db.run(
                 `INSERT INTO channels (
                     channel_id, channel_title, custom_url, description,
@@ -194,7 +288,6 @@ class YouTubeScraperDatabase {
         return true;
     }
 
-    // Сохраняем информацию о сайте
     async saveWebsite(websiteData) {
         const now = new Date().toISOString();
         
@@ -204,7 +297,6 @@ class YouTubeScraperDatabase {
         );
 
         if (existing) {
-            // Обновляем существующую запись
             await this.db.run(
                 `UPDATE websites SET
                     http_status = COALESCE(?, http_status),
@@ -226,7 +318,6 @@ class YouTubeScraperDatabase {
                 ]
             );
         } else {
-            // Создаем новую запись
             await this.db.run(
                 `INSERT INTO websites (
                     url, domain, http_status, title, has_contact_info,
@@ -248,7 +339,6 @@ class YouTubeScraperDatabase {
         return true;
     }
 
-    // Проверяем, есть ли сайт в базе и актуальна ли информация
     async getWebsiteInfo(url, maxAgeDays = 7) {
         const result = await this.db.get(
             `SELECT * FROM websites WHERE url = ?`,
@@ -270,7 +360,6 @@ class YouTubeScraperDatabase {
         };
     }
 
-    // Получаем статистику
     async getStats() {
         const stats = await this.db.get(`
             SELECT 
@@ -291,8 +380,7 @@ class YouTubeScraperDatabase {
         return { ...stats, ...recentChannels };
     }
 
-    // Экспорт данных в CSV
-    async exportToCSV(filename) {
+    async exportAllDataToCSV(filename) {
         const channels = await this.db.all(`
             SELECT 
                 c.channel_id,
@@ -315,13 +403,13 @@ class YouTubeScraperDatabase {
         `);
 
         if (channels.length === 0) {
-            console.log('Нет данных для экспорта');
+            console.log('Нет данных для экспорта из базы данных');
             return false;
         }
 
         const csv = parse(channels);
         fs.writeFileSync(filename, csv);
-        console.log(`✅ Экспортировано ${channels.length} записей в ${filename}`);
+        console.log(`📊 Экспортировано ${channels.length} записей из БД в ${filename}`);
         return true;
     }
 
@@ -334,27 +422,121 @@ class YouTubeScraperDatabase {
 
 // ================== ОСНОВНОЙ КЛАСС СКРАПЕРА ==================
 class YouTubeChannelScraper {
-    constructor(config, database) {
+    constructor(config, database, apiKeyManager) {
         this.config = config;
         this.database = database;
-        this.youtube = google.youtube({
-            version: 'v3',
-            auth: config.YOUTUBE_API_KEY
-        });
+        this.apiKeyManager = apiKeyManager;
         this.results = [];
         this.processedChannels = new Set();
+        this.quotaUsed = 0;
+        this.channelsProcessed = 0;
     }
 
     async sleep(ms) {
         return new Promise(resolve => setTimeout(resolve, ms));
     }
 
-    // Поиск каналов по ключевым словам
+    // Экспорт текущих результатов в CSV
+    async exportResultsToCSV() {
+        if (this.results.length === 0) {
+            console.log('Нет результатов для экспорта');
+            return false;
+        }
+
+        const structuredResults = this.results.map(result => ({
+            'Дата': result.date,
+            'Название канала': result.channel_title,
+            'Ссылка на последнее видео': result.last_video_url,
+            'Сайт': result.website_url,
+            'Контактная информация': result.has_contact_info,
+            'Бизнес-сайт': result.is_business_site,
+            'Ключевое слово': result.source_keyword
+        }));
+
+        const csv = parse(structuredResults, {
+            fields: [
+                'Дата',
+                'Название канала', 
+                'Ссылка на последнее видео',
+                'Сайт',
+                'Контактная информация',
+                'Бизнес-сайт',
+                'Ключевое слово'
+            ],
+            delimiter: ';',
+            withBOM: true
+        });
+
+        fs.writeFileSync(this.config.OUTPUT_FILE, csv);
+        console.log(`💾 CSV файл сохранен: ${this.config.OUTPUT_FILE}`);
+        console.log(`📊 Экспортировано записей: ${this.results.length}`);
+        
+        await this.createHTMLReport();
+        
+        return true;
+    }
+
+    // Создаем HTML отчет
+    async createHTMLReport() {
+        const html = `
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="UTF-8">
+            <title>YouTube Channels Report</title>
+            <style>
+                body { font-family: Arial, sans-serif; margin: 40px; }
+                table { border-collapse: collapse; width: 100%; }
+                th, td { border: 1px solid #ddd; padding: 12px; text-align: left; }
+                th { background-color: #f2f2f2; }
+                tr:nth-child(even) { background-color: #f9f9f9; }
+                .business-site { background-color: #e8f5e8; }
+                .has-contact { background-color: #e3f2fd; }
+            </style>
+        </head>
+        <body>
+            <h1>YouTube Channels Report</h1>
+            <p>Generated: ${new Date().toLocaleString()}</p>
+            <p>Total channels: ${this.results.length}</p>
+            
+            <table>
+                <tr>
+                    <th>Дата</th>
+                    <th>Название канала</th>
+                    <th>Последнее видео</th>
+                    <th>Сайт</th>
+                    <th>Контакты</th>
+                    <th>Бизнес-сайт</th>
+                    <th>Ключевое слово</th>
+                </tr>
+                ${this.results.map(result => `
+                <tr class="${result.is_business_site === 'Да' ? 'business-site' : ''}">
+                    <td>${result.date}</td>
+                    <td>${result.channel_title}</td>
+                    <td><a href="${result.last_video_url}" target="_blank">Ссылка</a></td>
+                    <td><a href="${result.website_url}" target="_blank">${result.website_url}</a></td>
+                    <td>${result.has_contact_info}</td>
+                    <td>${result.is_business_site}</td>
+                    <td>${result.source_keyword}</td>
+                </tr>
+                `).join('')}
+            </table>
+        </body>
+        </html>
+        `;
+        
+        fs.writeFileSync('report.html', html);
+        console.log('📋 HTML отчет создан: report.html');
+    }
+
     async searchChannelsByKeyword(keyword) {
         try {
             console.log(`🔍 Ищу каналы по ключевому слову: "${keyword}"`);
             
-            const response = await this.youtube.search.list({
+            const youtube = this.apiKeyManager.getYoutubeClient();
+            this.apiKeyManager.useQuota(1);
+            
+            const response = await youtube.search.list({
                 part: 'snippet',
                 q: keyword,
                 type: 'channel',
@@ -380,92 +562,125 @@ class YouTubeChannelScraper {
             
         } catch (error) {
             console.error(`   Ошибка поиска: ${error.message}`);
+            this.apiKeyManager.markFailure();
             return [];
         }
     }
 
-    // Получение детальной информации о канале
-    async getChannelDetails(channelId) {
+    async getChannelsDetailsBatch(channelIds) {
         try {
-            const response = await this.youtube.channels.list({
-                part: 'snippet,statistics',
-                id: channelId
+            if (channelIds.length === 0) return [];
+            
+            const youtube = this.apiKeyManager.getYoutubeClient();
+            this.apiKeyManager.useQuota(1);
+            
+            const response = await youtube.channels.list({
+                part: 'snippet,statistics,contentDetails',
+                id: channelIds.join(','),
+                maxResults: 50
             });
 
-            if (!response.data.items[0]) return null;
-
-            const channel = response.data.items[0];
-            const subscribers = parseInt(channel.statistics.subscriberCount) || 0;
-            
-            if (subscribers < this.config.MIN_SUBSCRIBERS) {
-                console.log(`   ✗ ${channel.snippet.title}: ${subscribers} подписчиков (<${this.config.MIN_SUBSCRIBERS})`);
-                return null;
+            const results = [];
+            for (const channel of response.data.items) {
+                const subscribers = parseInt(channel.statistics.subscriberCount) || 0;
+                
+                if (subscribers >= this.config.MIN_SUBSCRIBERS) {
+                    console.log(`   ✓ ${channel.snippet.title}: ${subscribers.toLocaleString()} подписчиков`);
+                    
+                    results.push({
+                        id: channel.id,
+                        title: channel.snippet.title,
+                        description: channel.snippet.description,
+                        subscribers: subscribers,
+                        customUrl: channel.snippet.customUrl,
+                        publishedAt: channel.snippet.publishedAt,
+                        language: channel.snippet.defaultLanguage || this.config.LANGUAGE,
+                        uploadsPlaylistId: channel.contentDetails?.relatedPlaylists?.uploads
+                    });
+                } else {
+                    console.log(`   ✗ ${channel.snippet.title}: ${subscribers} подписчиков (<${this.config.MIN_SUBSCRIBERS})`);
+                }
             }
-
-            console.log(`   ✓ ${channel.snippet.title}: ${subscribers.toLocaleString()} подписчиков`);
-
-            return {
-                id: channelId,
-                title: channel.snippet.title,
-                description: channel.snippet.description,
-                subscribers: subscribers,
-                customUrl: channel.snippet.customUrl,
-                publishedAt: channel.snippet.publishedAt,
-                language: channel.snippet.defaultLanguage || this.config.LANGUAGE
-            };
-
+            
+            return results;
+            
         } catch (error) {
-            console.error(`   Ошибка получения данных канала: ${error.message}`);
-            return null;
+            console.error(`   Ошибка получения данных каналов: ${error.message}`);
+            this.apiKeyManager.markFailure();
+            return [];
         }
     }
 
-    // Получение последнего видео канала
-    async getLatestVideo(channelId) {
+    async getLatestVideoOptimized(channelId, uploadsPlaylistId) {
         try {
-            const response = await this.youtube.search.list({
+            if (!uploadsPlaylistId) {
+                const youtube = this.apiKeyManager.getYoutubeClient();
+                this.apiKeyManager.useQuota(1);
+                
+                const channelResponse = await youtube.channels.list({
+                    part: 'contentDetails',
+                    id: channelId
+                });
+
+                if (!channelResponse.data.items[0]) return null;
+                uploadsPlaylistId = channelResponse.data.items[0].contentDetails.relatedPlaylists.uploads;
+            }
+
+            const youtube = this.apiKeyManager.getYoutubeClient();
+            this.apiKeyManager.useQuota(1);
+            
+            const playlistResponse = await youtube.playlistItems.list({
                 part: 'snippet',
-                channelId: channelId,
-                order: 'date',
-                type: 'video',
+                playlistId: uploadsPlaylistId,
                 maxResults: 1
             });
 
-            if (!response.data.items[0]) {
+            if (!playlistResponse.data.items[0]) {
                 console.log(`   ✗ Нет видео на канале`);
                 return null;
             }
 
-            const video = response.data.items[0];
+            const video = playlistResponse.data.items[0];
             return {
-                videoId: video.id.videoId,
+                videoId: video.snippet.resourceId.videoId,
                 title: video.snippet.title,
                 publishedAt: video.snippet.publishedAt,
-                url: `https://youtube.com/watch?v=${video.id.videoId}`
+                url: `https://youtube.com/watch?v=${video.snippet.resourceId.videoId}`
             };
 
         } catch (error) {
             console.error(`   Ошибка получения видео: ${error.message}`);
+            this.apiKeyManager.markFailure();
             return null;
         }
     }
 
-    // Получение описания видео
-    async getVideoDescription(videoId) {
+    async getVideoDescriptionsBatch(videoIds) {
         try {
-            const response = await this.youtube.videos.list({
+            if (videoIds.length === 0) return {};
+            
+            const youtube = this.apiKeyManager.getYoutubeClient();
+            this.apiKeyManager.useQuota(1);
+            
+            const response = await youtube.videos.list({
                 part: 'snippet',
-                id: videoId
+                id: videoIds.join(',')
             });
 
-            return response.data.items[0]?.snippet?.description || '';
+            const descriptions = {};
+            for (const video of response.data.items) {
+                descriptions[video.id] = video.snippet.description || '';
+            }
+            
+            return descriptions;
+            
         } catch (error) {
-            console.error(`   Ошибка получения описания видео: ${error.message}`);
-            return '';
+            console.error(`   Ошибка получения описаний видео: ${error.message}`);
+            this.apiKeyManager.markFailure();
+            return {};
         }
     }
 
-    // Извлечение и фильтрация ссылок
     extractWebsiteLinks(text) {
         if (!text) return [];
         
@@ -485,8 +700,11 @@ class YouTubeChannelScraper {
                 
                 if (!isBlacklisted) {
                     const anchorText = this.extractAnchorText(text, link).toLowerCase();
-                    const priorityAnchors = ['website', 'site', 'official', 'get', 'book', 'buy', 'shop'];
-                    const isPriority = priorityAnchors.some(anchor => anchorText.includes(anchor));
+                    
+                    const priorityAnchors = this.config.PRIORITY_ANCHORS || ['website', 'site', 'official'];
+                    const isPriority = priorityAnchors.some(anchor => 
+                        anchorText.includes(anchor.toLowerCase())
+                    );
                     
                     filteredLinks.push({
                         url: link,
@@ -508,10 +726,22 @@ class YouTubeChannelScraper {
         return text.substring(start, end).replace(/\n/g, ' ').trim();
     }
 
-    // Проверка сайта с кэшированием в базе данных
+    async checkWebsitesBatch(links, channelId = null) {
+        const results = [];
+        const promises = [];
+        
+        for (let i = 0; i < links.length && i < this.config.MAX_CONCURRENT_CHECKS; i++) {
+            promises.push(this.checkWebsite(links[i].url, channelId));
+        }
+        
+        const batchResults = await Promise.all(promises);
+        results.push(...batchResults);
+        
+        return results;
+    }
+
     async checkWebsite(url, channelId = null) {
         try {
-            // Проверяем, есть ли сайт в базе данных
             const cached = await this.database.getWebsiteInfo(url, 7);
             
             if (cached.exists && !cached.needsRefresh) {
@@ -534,7 +764,6 @@ class YouTubeChannelScraper {
             const title = $('title').text() || '';
             const h1 = $('h1').first().text() || '';
             
-            // Проверяем признаки бизнес-сайта
             const hasContactInfo = $('a[href*="mailto:"]').length > 0 || 
                                   $('a[href*="tel:"]').length > 0 ||
                                   $('a:contains("contact")').length > 0 ||
@@ -555,7 +784,6 @@ class YouTubeChannelScraper {
                 channel_id: channelId
             };
 
-            // Сохраняем в базу данных
             await this.database.saveWebsite(websiteData);
 
             return {
@@ -576,7 +804,6 @@ class YouTubeChannelScraper {
                 channel_id: channelId
             };
 
-            // Сохраняем даже неудачную попытку
             await this.database.saveWebsite(websiteData);
 
             return {
@@ -587,190 +814,263 @@ class YouTubeChannelScraper {
         }
     }
 
-    // Основной процесс
     async run() {
-        console.log('🚀 Запуск YouTube Channel Scraper с базой данных...\n');
+        console.log('🚀 Запуск оптимизированного YouTube Channel Scraper...\n');
         
-        // Показываем статистику
+        // Показываем загруженные конфиги
+        console.log(`📁 Загружено приоритетных анкоров: ${this.config.PRIORITY_ANCHORS.length}`);
+        console.log(`📁 Загружено доменов в черном списке: ${this.config.BLACKLIST_DOMAINS.length}`);
+        
         const stats = await this.database.getStats();
         console.log(`📊 Статистика базы данных:`);
         console.log(`   Всего каналов: ${stats.total_channels || 0}`);
         console.log(`   Каналов с сайтами: ${stats.channels_with_website || 0}`);
-        console.log(`   Проверено за последние 7 дней: ${stats.recent_channels || 0}\n`);
+        console.log(`   API ключей доступно: ${this.apiKeyManager.apiKeys.length}`);
+        console.log(`   Остаток квоты на текущем ключе: ${this.apiKeyManager.getRemainingQuota()}\n`);
         
-        // Сбор всех каналов по ключевым словам
         let allChannels = [];
         for (const keyword of this.config.SEARCH_KEYWORDS) {
             const channels = await this.searchChannelsByKeyword(keyword);
             allChannels = [...allChannels, ...channels];
-            await this.sleep(1000);
+            await this.sleep(this.config.REQUEST_DELAY);
         }
         
         console.log(`\n📊 Всего найдено уникальных каналов: ${allChannels.length}\n`);
         
-        // Обработка каждого канала
-        for (let i = 0; i < allChannels.length; i++) {
-            const channel = allChannels[i];
-            console.log(`\n[${i+1}/${allChannels.length}] Канал: ${channel.title}`);
+        const batchSize = 50;
+        for (let batchStart = 0; batchStart < allChannels.length; batchStart += batchSize) {
+            const batchEnd = Math.min(batchStart + batchSize, allChannels.length);
+            const batch = allChannels.slice(batchStart, batchEnd);
             
-            // Проверяем в базе данных, нужно ли обрабатывать
-            const shouldProcess = await this.database.shouldProcessChannel(
-                channel.id, 
-                this.config.RECHECK_DAYS
-            );
+            console.log(`\n📦 Обработка группы ${batchStart/batchSize + 1}/${Math.ceil(allChannels.length/batchSize)}`);
             
-            if (!shouldProcess.shouldProcess) {
-                console.log(`   ⏭️ Пропускаем: ${shouldProcess.reason}`);
-                continue;
-            }
+            const channelIds = batch.map(c => c.id);
+            const channelsDetails = await this.getChannelsDetailsBatch(channelIds);
             
-            console.log(`   ✅ ${shouldProcess.reason}`);
-            
-            // Получаем детали канала
-            const details = await this.getChannelDetails(channel.id);
-            if (!details) {
-                await this.sleep(500);
-                continue;
-            }
-            
-            // Получаем последнее видео
-            const video = await this.getLatestVideo(channel.id);
-            if (!video) {
-                await this.sleep(500);
-                continue;
-            }
-            
-            // Получаем описание видео
-            const videoDescription = await this.getVideoDescription(video.videoId);
-            await this.sleep(500);
-            
-            // Извлекаем ссылки
-            const channelLinks = this.extractWebsiteLinks(details.description);
-            const videoLinks = this.extractWebsiteLinks(videoDescription);
-            const allLinks = [...channelLinks, ...videoLinks];
-            const uniqueLinks = Array.from(
-                new Map(allLinks.map(link => [link.url, link])).values()
-            );
-            
-            let primaryWebsite = null;
-            let websiteData = null;
-            
-            // Если нашли сайты
-            if (uniqueLinks.length > 0) {
-                // Проверяем первый (самый приоритетный) сайт
-                const primaryLink = uniqueLinks[0];
-                websiteData = await this.checkWebsite(primaryLink.url, channel.id);
+            const videoPromises = channelsDetails.map(async (channel) => {
+                const shouldProcess = await this.database.shouldProcessChannel(
+                    channel.id, 
+                    this.config.RECHECK_DAYS
+                );
                 
-                primaryWebsite = {
-                    url: primaryLink.url,
-                    domain: primaryLink.domain,
-                    anchor: primaryLink.anchor,
-                    ...websiteData
+                if (!shouldProcess.shouldProcess) {
+                    console.log(`   ⏭️ ${channel.title}: ${shouldProcess.reason}`);
+                    return null;
+                }
+                
+                console.log(`   ✅ ${channel.title}: ${shouldProcess.reason}`);
+                
+                const video = await this.getLatestVideoOptimized(channel.id, channel.uploadsPlaylistId);
+                if (!video) return null;
+                
+                return {
+                    channel: channel,
+                    video: video,
+                    videoId: video.videoId
                 };
-                
-                console.log(`   🌐 Сайт: ${primaryLink.domain}`);
-                console.log(`      Статус: ${websiteData.http_status}`);
-                console.log(`      Бизнес-сайт: ${websiteData.is_business_site ? 'Да' : 'Нет'}`);
-                console.log(`      Из кэша: ${websiteData.fromCache ? 'Да' : 'Нет'}`);
-            }
-            
-            // Сохраняем информацию о канале в базу данных
-            await this.database.saveChannel({
-                channel_id: channel.id,
-                channel_title: details.title,
-                custom_url: details.customUrl,
-                description: details.description.substring(0, 1000),
-                subscribers: details.subscribers,
-                language: details.language,
-                last_video_id: video.videoId,
-                website_found: uniqueLinks.length > 0,
-                website_url: primaryWebsite?.url || null
             });
             
-            // Сохраняем результат для CSV экспорта
-            if (primaryWebsite && websiteData?.is_business_site) {
-                this.results.push({
-                    date: new Date().toISOString().split('T')[0],
-                    channel_title: details.title,
+            const videosData = (await Promise.all(videoPromises)).filter(v => v !== null);
+            
+            const videoIds = videosData.map(v => v.videoId);
+            const videoDescriptions = await this.getVideoDescriptionsBatch(videoIds);
+            
+            for (const data of videosData) {
+                if (!data) continue;
+                
+                const { channel, video } = data;
+                const videoDescription = videoDescriptions[video.videoId] || '';
+                
+                const channelLinks = this.extractWebsiteLinks(channel.description);
+                const videoLinks = this.extractWebsiteLinks(videoDescription);
+                const allLinks = [...channelLinks, ...videoLinks];
+                const uniqueLinks = Array.from(
+                    new Map(allLinks.map(link => [link.url, link])).values()
+                );
+                
+                let primaryWebsite = null;
+                let websiteData = null;
+                
+                if (uniqueLinks.length > 0) {
+                    const websiteResults = await this.checkWebsitesBatch(uniqueLinks, channel.id);
+                    const validWebsites = websiteResults.filter(w => w.is_business_site);
+                    
+                    if (validWebsites.length > 0) {
+                        websiteData = validWebsites[0];
+                        primaryWebsite = {
+                            url: uniqueLinks[0].url,
+                            domain: uniqueLinks[0].domain,
+                            anchor: uniqueLinks[0].anchor,
+                            ...websiteData
+                        };
+                        
+                        console.log(`   🌐 ${channel.title}: ${uniqueLinks[0].domain}`);
+                        console.log(`      Бизнес-сайт: Да, Из кэша: ${websiteData.fromCache ? 'Да' : 'Нет'}`);
+                    }
+                }
+                
+                await this.database.saveChannel({
                     channel_id: channel.id,
-                    channel_url: `https://youtube.com/channel/${channel.id}`,
-                    subscribers: details.subscribers,
-                    last_video_title: video.title,
-                    last_video_url: video.url,
-                    video_published_at: video.publishedAt,
-                    website_url: primaryWebsite.url,
-                    website_domain: primaryWebsite.domain,
-                    website_title: websiteData.title,
-                    http_status: websiteData.http_status,
-                    has_contact_info: websiteData.has_contact_info,
-                    is_business_site: websiteData.is_business_site,
-                    source_keyword: this.config.SEARCH_KEYWORDS.find(k => 
-                        details.description.toLowerCase().includes(k.toLowerCase()) || 
-                        details.title.toLowerCase().includes(k.toLowerCase())
-                    ) || 'unknown'
+                    channel_title: channel.title,
+                    custom_url: channel.customUrl,
+                    description: channel.description.substring(0, 1000),
+                    subscribers: channel.subscribers,
+                    language: channel.language,
+                    last_video_id: video.videoId,
+                    website_found: uniqueLinks.length > 0,
+                    website_url: primaryWebsite?.url || null
                 });
+                
+                if (primaryWebsite && websiteData?.is_business_site) {
+                    this.results.push({
+                        date: new Date().toISOString().split('T')[0],
+                        channel_title: channel.title,
+                        last_video_url: video.url,
+                        website_url: primaryWebsite.url,
+                        has_contact_info: websiteData.has_contact_info ? 'Да' : 'Нет',
+                        is_business_site: 'Да',
+                        source_keyword: this.config.SEARCH_KEYWORDS.find(k => 
+                            channel.description.toLowerCase().includes(k.toLowerCase()) || 
+                            channel.title.toLowerCase().includes(k.toLowerCase())
+                        ) || 'unknown'
+                    });
+                }
+                
+                this.channelsProcessed++;
+                
+                await this.sleep(this.config.REQUEST_DELAY);
             }
             
-            // Пауза между каналами
-            await this.sleep(1500);
+            await this.sleep(2000);
+            
+            if (this.apiKeyManager.getRemainingQuota() < 100) {
+                console.log(`⚠️ Мало квоты (${this.apiKeyManager.getRemainingQuota()}), ротация ключа...`);
+                this.apiKeyManager.rotateKey();
+            }
         }
         
-        // Экспортируем результаты
         if (this.results.length > 0) {
-            const csv = parse(this.results);
-            fs.writeFileSync(this.config.OUTPUT_FILE, csv);
-            console.log(`\n💾 CSV файл сохранен: ${this.config.OUTPUT_FILE}`);
+            await this.exportResultsToCSV();
         }
+
+        await this.database.exportAllDataToCSV('database_export.csv');
         
-        // Экспортируем из базы данных
-        await this.database.exportToCSV('database_export.csv');
-        
-        // Показываем финальную статистику
-        const finalStats = await this.database.getStats();
+        const apiStats = this.apiKeyManager.getStats();
         console.log('\n' + '='.repeat(60));
         console.log('🎉 Сбор данных завершен!');
         console.log('📊 Финальная статистика:');
-        console.log(`   Всего каналов в базе: ${finalStats.total_channels || 0}`);
-        console.log(`   Каналов с сайтами: ${finalStats.channels_with_website || 0}`);
-        console.log(`   Обработано в этой сессии: ${this.results.length}`);
-        console.log(`   Среднее кол-во подписчиков: ${Math.round(finalStats.avg_subscribers || 0)}`);
+        console.log(`   Обработано каналов: ${this.channelsProcessed}`);
+        console.log(`   Найдено сайтов: ${this.results.length}`);
+        console.log(`   Использовано API ключей: ${apiStats.totalKeys}`);
         console.log('='.repeat(60));
+        
+        return {
+            channelsProcessed: this.channelsProcessed,
+            websitesFound: this.results.length,
+            apiKeysUsed: apiStats.totalKeys,
+            quotas: apiStats.quotas
+        };
     }
 }
 
 // ================== ЗАПУСК СКРИПТА ==================
 async function main() {
-    // Проверка API ключа
-    if (CONFIG.YOUTUBE_API_KEY === 'YOUR_YOUTUBE_API_KEY') {
-        console.error('\n❌ ОШИБКА: Установите YouTube API ключ');
+    if (CONFIG.YOUTUBE_API_KEYS.length === 0 || CONFIG.YOUTUBE_API_KEYS[0] === 'YOUR_YOUTUBE_API_KEY') {
+        console.error('\n❌ ОШИБКА: Установите YouTube API ключи');
         process.exit(1);
     }
     
     console.log(`
     ============================================
-    YouTube Channel Scraper с базой данных
+    Оптимизированный YouTube Channel Scraper
+    Поддержка ${CONFIG.YOUTUBE_API_KEYS.length} API ключей
+    Конфигурация загружается из внешних файлов
     ============================================
     `);
     
-    // Инициализация базы данных
+    const apiKeyManager = new ApiKeyManager(CONFIG.YOUTUBE_API_KEYS);
+    
     const database = new YouTubeScraperDatabase(CONFIG.DATABASE_FILE);
     await database.init();
     
-    // Запуск скрапера
-    const scraper = new YouTubeChannelScraper(CONFIG, database);
-    await scraper.run();
+    const scraper = new YouTubeChannelScraper(CONFIG, database, apiKeyManager);
+    const results = await scraper.run();
     
-    // Закрытие базы данных
     await database.close();
     console.log('\n✅ База данных закрыта');
+    
+    // Создаем README файл с инструкциями
+    createConfigReadme();
 }
 
-// Запуск
+// Создаем файл README с инструкциями
+function createConfigReadme() {
+    const readme = `
+# 📁 Конфигурационные файлы YouTube Scraper
+
+## Файлы конфигурации:
+
+### 1. config_priority_anchors.json
+Список ключевых слов для определения приоритетных ссылок.
+Формат: JSON массив строк.
+
+Пример:
+[
+  "website",
+  "site", 
+  "official",
+  "buy",
+  "shop",
+  "сайт",
+  "официальный",
+  "купить",
+  "магазин"
+]
+
+### 2. config_blacklist_domains.json  
+Список доменов, которые нужно игнорировать.
+Формат: JSON массив строк.
+
+Пример:
+[
+  "youtube.com",
+  "facebook.com",
+  "instagram.com",
+  "twitter.com"
+]
+
+## 📝 Как редактировать:
+
+1. Откройте нужный файл в текстовом редакторе
+2. Добавьте или удалите элементы из массива
+3. Сохраните файл
+4. Перезапустите скрапер
+
+## 🔄 Автоматическая перезагрузка:
+Конфигурация загружается при каждом запуске скрапера.
+Нет необходимости перекомпилировать код.
+
+## ⚠️ Важно:
+- Файлы должны быть в формате JSON
+- Каждый элемент массива в кавычках
+- Не добавляйте запятую после последнего элемента
+- Если файл не найден, будут использованы значения по умолчанию
+
+## 📊 Текущая конфигурация:
+- Приоритетных анкоров: ${CONFIG.PRIORITY_ANCHORS.length}
+- Доменов в черном списке: ${CONFIG.BLACKLIST_DOMAINS.length}
+- API ключей: ${CONFIG.YOUTUBE_API_KEYS.length}
+- Ключевых слов поиска: ${CONFIG.SEARCH_KEYWORDS.length}
+    `;
+    
+    fs.writeFileSync('CONFIG_README.md', readme);
+    console.log('📖 Файл с инструкциями создан: CONFIG_README.md');
+}
+
 main().catch(async (error) => {
     console.error('\n❌ Критическая ошибка:', error.message);
     console.error(error.stack);
     
-    // Пытаемся закрыть базу данных даже при ошибке
     try {
         const db = new YouTubeScraperDatabase(CONFIG.DATABASE_FILE);
         await db.close();
